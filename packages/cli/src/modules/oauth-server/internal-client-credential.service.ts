@@ -1,0 +1,130 @@
+import { Logger } from '@n8n/backend-common';
+import { type OperationContext, ServiceAccountClientCredentialRepository } from '@n8n/db';
+import { Service } from '@n8n/di';
+import { Cipher } from 'n8n-core';
+
+import { SYSTEM_TRUSTED_SOURCE_ID } from '@/modules/inbound-auth-core/constants';
+
+import { hashClientSecret, isCredentialUsable } from './client-secret';
+import { OAuthClientCredentialRepository } from './database/repositories/oauth-client-credential.repository';
+
+export type InternalClientCredential = { clientId: string; clientSecret: string };
+
+/**
+ * Keeps a readable copy of the newest client secret that an admin created for a
+ * service account, so that n8n can present it at its own OAuth server, for
+ * example for an agent or a credential that acts as the account.
+ *
+ * Our OAuth server checks a secret against its hash in `oauth_client_credential`,
+ * as for any client. The copy is encrypted in `service_account_client_credential`,
+ * linked to the trusted source of our own OAuth server. That is the same place as
+ * for an external authorization server, so internal and external servers work
+ * the same way.
+ *
+ * The table holds one secret for each account and server, so a new credential
+ * replaces the copy. The hash of the copy is the verifier of its credential, so
+ * the two rows stay linked without an extra column.
+ */
+@Service()
+export class InternalClientCredentialService {
+	constructor(
+		private readonly credentialRepository: OAuthClientCredentialRepository,
+		private readonly clientCredentialRepository: ServiceAccountClientCredentialRepository,
+		private readonly cipher: Cipher,
+		private readonly logger: Logger,
+	) {}
+
+	/**
+	 * Stores the encrypted copy of a new secret. It replaces the copy of an older
+	 * secret. Without the trusted source of our OAuth server, it stores nothing:
+	 * the copy must never stop an admin from creating a credential.
+	 */
+	async keep(
+		serviceAccountId: string,
+		clientId: string,
+		clientSecret: string,
+		ctx: OperationContext,
+	): Promise<void> {
+		const kept = await this.clientCredentialRepository.upsertIfSourceExists(
+			{
+				serviceAccountId,
+				trustedSourceId: SYSTEM_TRUSTED_SOURCE_ID,
+				clientId,
+				type: 'client_secret',
+				secret: await this.cipher.encryptV2(clientSecret),
+			},
+			ctx,
+		);
+		if (!kept) {
+			this.logger.warn(
+				'Kept no copy of the client secret: the trusted source of the n8n OAuth server does not exist',
+				{ serviceAccountId, trustedSourceId: SYSTEM_TRUSTED_SOURCE_ID },
+			);
+		}
+	}
+
+	/**
+	 * Deletes the copy if it is the secret of the credential with this verifier,
+	 * for example when an admin revokes that credential. A copy of another
+	 * credential stays. A copy that n8n cannot decrypt is deleted too: the copy
+	 * must never stop an admin from revoking a credential.
+	 */
+	async forget(serviceAccountId: string, verifier: string, ctx: OperationContext): Promise<void> {
+		const stored = await this.clientCredentialRepository.findForSource(
+			serviceAccountId,
+			SYSTEM_TRUSTED_SOURCE_ID,
+			ctx,
+		);
+		if (!stored) return;
+
+		const secret = await this.decrypt(serviceAccountId, stored.secret);
+		if (secret !== null && hashClientSecret(secret) !== verifier) return;
+
+		await this.clientCredentialRepository.deleteForSource(
+			serviceAccountId,
+			SYSTEM_TRUSTED_SOURCE_ID,
+			ctx,
+		);
+	}
+
+	/**
+	 * The credential that n8n can present as the service account, or `null` when
+	 * there is none, when its credential can no longer log in, or when n8n
+	 * cannot decrypt the copy.
+	 */
+	async find(serviceAccountId: string): Promise<InternalClientCredential | null> {
+		const stored = await this.clientCredentialRepository.findForSource(
+			serviceAccountId,
+			SYSTEM_TRUSTED_SOURCE_ID,
+			{},
+		);
+		if (!stored) return null;
+
+		const clientSecret = await this.decrypt(serviceAccountId, stored.secret);
+		if (clientSecret === null) return null;
+		const credential = await this.credentialRepository.findOneByVerifier(
+			stored.clientId,
+			hashClientSecret(clientSecret),
+			{},
+		);
+		if (!credential || !isCredentialUsable(credential, new Date())) return null;
+
+		return { clientId: stored.clientId, clientSecret };
+	}
+
+	/**
+	 * The secret in the copy, or `null` when n8n cannot decrypt it. The cipher
+	 * returns an empty string for some invalid values instead of an error, and a
+	 * real secret is never empty, so both count as a failure.
+	 */
+	private async decrypt(serviceAccountId: string, encrypted: string): Promise<string | null> {
+		try {
+			const secret = await this.cipher.decryptV2(encrypted);
+			if (secret !== '') return secret;
+			this.logger.warn('Cannot decrypt a copy of a client secret', { serviceAccountId });
+		} catch (error) {
+			this.logger.warn('Cannot decrypt a copy of a client secret', { serviceAccountId, error });
+		}
+		return null;
+	}
+}
