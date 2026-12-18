@@ -4,15 +4,16 @@ import type {
 	ServiceAccountCredentialResponse,
 } from '@n8n/api-types';
 import { EventService, loginIdOf } from '@n8n/backend-services';
-import type { OperationContext, User } from '@n8n/db';
+import { type OperationContext, TransactionRunner, type User } from '@n8n/db';
 import { Service } from '@n8n/di';
 import { BadRequestError, NotFoundError, UnexpectedError } from '@n8n/errors';
-import { createHash, randomBytes } from 'node:crypto';
 import { validate as isUuid, v7 as uuidv7 } from 'uuid';
 
 import type { OAuthClientCredential } from '@/modules/oauth-server/database/entities/oauth-client-credential.entity';
 import { OAuthClientCredentialRepository } from '@/modules/oauth-server/database/repositories/oauth-client-credential.repository';
 import { OAuthClientRepository } from '@/modules/oauth-server/database/repositories/oauth-client.repository';
+import { generateClientSecret, hashClientSecret } from '@/modules/oauth-server/client-secret';
+import { InternalClientCredentialService } from '@/modules/oauth-server/internal-client-credential.service';
 
 import { ServiceAccountManagementService, toCreator } from './service-account-management.service';
 
@@ -24,8 +25,10 @@ export const MAX_ACTIVE_CREDENTIALS = 5;
 
 /**
  * Manages the credentials with which a standalone service account logs in.
- * n8n shows a secret one time, when it creates it, and stores only its hash.
- * A revoked credential stays in the list for audit.
+ * n8n shows a secret one time, when it creates it. The OAuth server checks
+ * its hash. n8n also keeps an encrypted copy of the newest secret, to present
+ * it as the account (see `InternalClientCredentialService`). A revoked
+ * credential stays in the list for audit.
  */
 @Service()
 export class ServiceAccountCredentialsService {
@@ -34,6 +37,8 @@ export class ServiceAccountCredentialsService {
 		private readonly oauthClientRepository: OAuthClientRepository,
 		private readonly credentialRepository: OAuthClientCredentialRepository,
 		private readonly eventService: EventService,
+		private readonly transactionRunner: TransactionRunner,
+		private readonly internalCredentials: InternalClientCredentialService,
 	) {}
 
 	/** Every credential of the account, revoked and expired ones too, newest first. */
@@ -75,19 +80,23 @@ export class ServiceAccountCredentialsService {
 		}
 
 		const id = uuidv7();
-		const clientSecret = randomBytes(32).toString('base64url');
-		await this.credentialRepository.create(
-			{
-				id,
-				clientId,
-				name,
-				type,
-				verifier: hashSecret(clientSecret),
-				expiresAt: expiry,
-				createdById: actor.id,
-			},
-			ctx,
-		);
+		const clientSecret = generateClientSecret();
+		await this.transactionRunner.run(ctx, async (txCtx) => {
+			await this.credentialRepository.create(
+				{
+					id,
+					clientId,
+					name,
+					type,
+					verifier: hashClientSecret(clientSecret),
+					expiresAt: expiry,
+					createdById: actor.id,
+				},
+				txCtx,
+			);
+			// n8n keeps a readable copy of the newest secret, to present it as the account.
+			await this.internalCredentials.keep(serviceAccountId, clientId, clientSecret, txCtx);
+		});
 
 		this.eventService.emit('service-account-credential-created', {
 			user: actor,
@@ -118,10 +127,18 @@ export class ServiceAccountCredentialsService {
 		const { account, clientId } = await this.findAccountAndClient(serviceAccountId);
 		const credential = await this.findCredentialOrFail(credentialId, clientId);
 
-		if (
+		const revoked =
 			credential.revokedAt === null &&
-			(await this.credentialRepository.revoke(credentialId, clientId, actor.id, ctx))
-		) {
+			(await this.transactionRunner.run(ctx, async (txCtx) => {
+				if (!(await this.credentialRepository.revoke(credentialId, clientId, actor.id, txCtx))) {
+					return false;
+				}
+				// A revoke also deletes the readable copy of the secret, so that n8n cannot present it.
+				await this.internalCredentials.forget(serviceAccountId, credential.verifier, txCtx);
+				return true;
+			}));
+
+		if (revoked) {
 			this.eventService.emit('service-account-credential-revoked', {
 				user: actor,
 				serviceAccountId,
@@ -159,11 +176,6 @@ export class ServiceAccountCredentialsService {
 		if (!credential) throw new NotFoundError('Credential not found');
 		return credential;
 	}
-}
-
-/** The OAuth server compares the hash of a presented secret with this value. */
-export function hashSecret(secret: string): string {
-	return createHash('sha256').update(secret).digest('hex');
 }
 
 function toResponse(
